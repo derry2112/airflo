@@ -235,7 +235,6 @@ def merchant_migration():
         return deleted
 
     def _copy_file_to_parent(ssh_client, remote_path, filename, **kwargs):
-        """Replace remote shell cp with BO SFTP -> S3 -> BO SFTP streaming."""
         client, bucket = _s3()
         key = _key(filename, kwargs) + '.parent-copy'
         try:
@@ -267,7 +266,6 @@ def merchant_migration():
                 args = ['./PWROCBC.sh', 'ocbc_acquiring_migration', date_str, filename, 'M'] + ['NULL'] * 8
                 cmd = f'cd {shlex.quote(parent)} && {shlex.join(args)}'
                 log_id = _insert_bashscript_log(workflow_name, kwargs['run_id'], cmd, 'ocbc_acquiring_migration')
-                # Drain both streams before checking exit status (large output must not deadlock).
                 _, stdout, stderr = ssh.exec_command(cmd)
                 channel = stdout.channel
                 out, err = bytearray(), bytearray()
