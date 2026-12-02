@@ -808,3 +808,16 @@ database, dan koreksi dengan versi/persetujuan tersedia pada
 Jalankan migrasi tambahan `dags/sql/settlement_ingestion_controls.sql` sebelum
 menjalankan versi DAG ini. Data lama tanpa checksum memerlukan review baseline;
 kode tidak mengisi checksum atau menghapus riwayat secara otomatis.
+
+
+Error sebelumnya muncul karena satu DOC__SUMM__ID punya beberapa baris di Way4 dengan pasangan channel yang berbeda. DAG berhenti sebelum update karena belum bisa menentukan baris sumber yang benar. Di run itu, tidak ada baris yang ter-update dan checkpoint tidak maju.
+
+Sekarang DAG mencocokkan channel yang sudah terisi di staging, lalu memprioritaskan RET_REF_NUMBER yang sama. Kalau hasilnya tinggal satu pilihan, DAG mengisi kolom yang kosong. Kalau masih ambigu, proses berhenti supaya tidak salah isi.
+
+Contohnya, staging sudah punya SOURCE_CHANNEL = A, tapi TARGET_CHANNEL masih kosong. Di Way4, untuk DOC__SUMM__ID yang sama, ada dua baris:
+Baris Way4	SOURCE_CHANNEL	TARGET_CHANNEL
+1	              A	              X
+2	              A	              Y
+
+
+Keduanya cocok dengan SOURCE_CHANNEL = A. Kalau RET_REF_NUMBER target cocok dengan baris 1 saja, DAG mengisi X. Kalau nomor referensi tidak membantu membedakan keduanya, DAG masih harus memilih antara X dan Y. Itulah kondisi ambigu. DAG berhenti sebelum meng-update halaman itu, dan checkpoint tidak maju.

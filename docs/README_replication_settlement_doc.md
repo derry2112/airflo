@@ -10,18 +10,19 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
 1. **Baca checkpoint PostgreSQL.** Airflow membaca timestamp sukses terakhir.
    Jika belum ada, proses dimulai dari `1970-01-01`.
 2. **Cari kandidat di SQL Server.** Ambil ID dokumen dengan
-   `DOC__SUMM__ID` terisi, `SOURCE_CHANNEL IS NULL`, `SOURCE_CODE` yang
+   `DOC__SUMM__ID` terisi, minimal satu channel kosong, `SOURCE_CODE` yang
    masuk daftar filter, dan `AMND_DATE` yang memenuhi checkpoint.
 3. **Ambil data Way4 di Oracle.** Kosongkan `TMP_DOC_SYNC`, isi dengan daftar
    ID kandidat, lalu join ke `OWS.DOC` untuk mengambil kedua channel.
 4. **Update dokumen di SQL Server.** Masukkan channel dari Way4 ke
    `#DOC_SYNC` bersama `RET_REF_NUMBER` milik kandidat SQL Server. Jalankan
-   `UPDATE ... JOIN` pada `RET_REF_NUMBER` dengan filter `SOURCE_CHANNEL IS NULL`.
-   Isi `SOURCE_CHANNEL`, lengkapi `TARGET_CHANNEL` jika kosong, lalu set
-   `SYNCH_TAG = 'Y'`. Dalam satu grup ID, DAG memprioritaskan baris Way4
-   dengan kedua channel terisi. Jika masih ada beberapa nilai sumber yang
-   berbeda, halaman gagal.
-5. **Simpan hasil di PostgreSQL.** Jika seluruh batch berhasil dan ada
+   `UPDATE ... JOIN` pada `RET_REF_NUMBER` selama minimal satu channel target masih kosong.
+   Isi hanya channel yang kosong dan lengkapi `TARGET_CODE` jika target kosong
+   serta sumber terisi, lalu set `SYNCH_TAG = 'Y'`. Baris Way4 harus punya
+   kedua channel terisi dan cocok dengan channel staging yang sudah ada.
+   Referensi Way4 harus terisi dan berbeda dari referensi target.
+   Bila hasilnya masih ambigu atau tidak ada yang cocok, halaman gagal.
+5. **Simpan hasil di PostgreSQL.** Jika seluruh batch dalam run berhasil dan ada
    update, simpan timestamp kandidat terakhir dari SQL Server beserta jumlah
    update. Jika batch gagal, gunakan checkpoint sukses sebelumnya saat
    menjalankan ulang.
@@ -36,7 +37,9 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
 | Task Airflow | `get_candidate_doc` mengambil kandidat, `sync_doc` memprosesnya, lalu `save_checkpoint` menyimpan hasil | Nama dan urutan ketiga task tetap sama. `get_candidate_doc` sekarang hanya mengirim checkpoint. `sync_doc` membaca halaman kandidat dan mengirim ringkasan hasil ke `save_checkpoint` |
 
 Halaman pertama menyertakan kandidat yang timestamp-nya sama dengan checkpoint.
-Filter `SOURCE_CHANNEL IS NULL` melewati dokumen yang channel-nya sudah terisi.
+Filter kandidat hanya mengambil dokumen dengan minimal satu channel kosong (NULL atau spasi).
+Setiap run memproses maksimal 2 halaman atau 40.000 kandidat. Trigger lagi
+untuk memproses kandidat yang tersisa.
 
 ## 3. Siapkan database dan Airflow
 
@@ -60,6 +63,11 @@ Kontainer `airflow-mssql` dikelola terpisah dari Compose.
 | SQL Server `SQL_REPLICATE` | `dbo.DOC` | [SQL Server](../mssql/init/01_replication_settlement_doc.sql) |
 
 Definisi tabel tersedia dalam satu [file CREATE TABLE](sql/replication_settlement_doc_create_tables.sql). Untuk setup dari awal, gunakan skrip inisialisasi pada tabel di atas.
+
+Definisi `DOC` mengikuti nama dan tipe dasar pada foto skema. Panjang teks,
+presisi angka, dan nullability masih perlu dicocokkan dengan metadata server.
+Definisi lengkap ini dipakai saat `DOC` dibuat dari awal. Skrip init tidak
+memigrasikan semua kolom pada tabel `DOC` yang sudah ada.
 
 Untuk volume PostgreSQL atau Oracle yang sudah diinisialisasi tetapi belum
 memiliki tabel di atas, terapkan skrip secara manual. Skrip init bawaan
@@ -111,7 +119,7 @@ membaca `OWS.DOC` serta mengisi dan melakukan `TRUNCATE` pada
 ## 5. Siapkan kandidat dan trigger
 
 1. Pastikan baris target di `SQL_REPLICATE.dbo.DOC` memiliki
-   `DOC__SUMM__ID`, `RET_REF_NUMBER` unik dan terisi, `SOURCE_CHANNEL IS NULL`,
+   `DOC__SUMM__ID`, `RET_REF_NUMBER` unik dan terisi, minimal satu channel kosong,
    dan `AMND_DATE` minimal sama
    dengan checkpoint sukses terakhir. Run pertama memakai tanggal
    `1970-01-01` jika belum ada checkpoint sukses.
@@ -139,8 +147,9 @@ setiap blok pada koneksi database yang sesuai.
 
 Di log `sync_doc`, periksa `CANDIDATE_PAGE`, `WAY4_DOC_COUNT`,
 `BATCH_UPDATE_ROWCOUNT`, dan `SYNC_FINISHED`. Untuk 200.001 kandidat sintetis
-dengan satu baris per ID, hasil yang diharapkan adalah **11 halaman, 41 batch**,
-dan `SYNC_FINISHED SUCCESS=200001 FAILED=0`.
+dengan satu baris per ID, hasil yang diharapkan adalah **11 halaman dan 41 batch
+dalam 6 run**. Lima run pertama memproses masing-masing 40.000 kandidat dan
+run terakhir memproses 1 kandidat. Periksa `SYNC_FINISHED` di setiap run.
 
 Jalankan di SQL Server untuk menghitung data simulasi yang sudah diproses.
 
@@ -165,11 +174,10 @@ LIMIT 5;
 ## 7. Jika run gagal atau timeout
 
 - Buka log task yang gagal. Kandidat yang tidak ditemukan di Way4 atau
-  memiliki `SOURCE_CHANNEL` kosong menggagalkan run. Periksa data sumber
+  memiliki salah satu channel kosong menggagalkan run. Periksa data sumber
   sebelum trigger ulang.
 - Jika batch gagal, DAG berhenti dan checkpoint sukses terakhir tetap berlaku.
-  Batch yang sudah commit tetap tersimpan. Saat trigger ulang, filter
-  `SOURCE_CHANNEL IS NULL` melewati baris yang sudah berhasil diisi.
+  Batch yang sudah commit tetap tersimpan. Saat trigger ulang, filter kandidat melewati baris yang sudah berhasil diisi.
   Entri `FAILED` di PostgreSQL dipakai untuk diagnosis.
 - Kode menetapkan batas DAG run **10 menit**, batas eksekusi task **15 menit**
   dan **0 retry**. Untuk run yang lambat, bandingkan waktu baca kandidat,

@@ -40,6 +40,16 @@ INNER JOIN OWS.TMP_DOC_SYNC t ON t.DOC__SUMM__ID = d.DOC__SUMM__ID
 ORDER BY d.DOC__SUMM__ID
 FETCH FIRST 20 ROWS ONLY;
 
+-- Diagnosis "conflicting Way4 rows". Isi bind :doc_summ_id dengan ID dari log.
+-- Ambil langsung dari OWS.DOC karena TMP_DOC_SYNC dibersihkan saat run berakhir.
+SELECT d.DOC__SUMM__ID, d.RET_REF_NUMBER, d.SOURCE_CHANNEL, d.TARGET_CHANNEL,
+       d.TARGET_CODE, d.AMND_DATE
+FROM OWS.DOC d
+WHERE d.DOC__SUMM__ID = :doc_summ_id
+  AND TRIM(d.SOURCE_CHANNEL) IS NOT NULL
+  AND TRIM(d.TARGET_CHANNEL) IS NOT NULL
+ORDER BY d.AMND_DATE DESC NULLS LAST, d.SOURCE_CHANNEL, d.TARGET_CHANNEL;
+
 
 -- SQL Server | database SQL_REPLICATE
 -- Isi @Checkpoint dengan hasil kueri PostgreSQL. NULL membuat kueri
@@ -53,7 +63,10 @@ BEGIN
         SELECT DISTINCT DOC__SUMM__ID, AMND_DATE, RET_REF_NUMBER
         FROM SQL_REPLICATE.dbo.DOC
         WHERE DOC__SUMM__ID IS NOT NULL
-          AND SOURCE_CHANNEL IS NULL
+          AND (
+              NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NULL
+              OR NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL
+          )
           AND SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
           AND AMND_DATE >= @Checkpoint
     ) AS candidates;
@@ -62,7 +75,8 @@ END;
 -- Verifikasi status data sintetis sebelum dan sesudah trigger.
 SELECT
     COUNT_BIG(*) AS simulation_rows,
-    COUNT_BIG(CASE WHEN SOURCE_CHANNEL IS NULL THEN 1 END) AS pending_rows,
+    COUNT_BIG(CASE WHEN NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NULL
+              OR NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL THEN 1 END) AS pending_rows,
     COUNT_BIG(
         CASE WHEN SOURCE_CHANNEL = 'SIM_SRC'
               AND TARGET_CHANNEL = 'SIM_TGT'

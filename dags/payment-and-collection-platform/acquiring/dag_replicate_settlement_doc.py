@@ -183,10 +183,14 @@ def dag_replication_settlement_doc():
 
         return _mssql(
             f"""
-            SELECT DISTINCT TOP (?) DOC__SUMM__ID, AMND_DATE, RET_REF_NUMBER
+            SELECT DISTINCT TOP (?) DOC__SUMM__ID, AMND_DATE, RET_REF_NUMBER,
+                SOURCE_CHANNEL, TARGET_CHANNEL
             FROM SQL_REPLICATE.dbo.DOC
             WHERE DOC__SUMM__ID IS NOT NULL
-              AND SOURCE_CHANNEL IS NULL
+              AND (
+                  NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NULL
+                  OR NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL
+              )
               AND SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
               AND {position_filter}
             ORDER BY AMND_DATE, DOC__SUMM__ID, RET_REF_NUMBER
@@ -216,7 +220,15 @@ def dag_replication_settlement_doc():
     #     return rows
 
     def _get_way4_doc():
-        rows = _oracle(""" SELECT d.DOC__SUMM__ID, d.SOURCE_CHANNEL, d.TARGET_CHANNEL, d.AMND_DATE FROM OWS.DOC d INNER JOIN TMP_DOC_SYNC t ON t.DOC__SUMM__ID = d.DOC__SUMM__ID """, fetch=True)
+        rows = _oracle(
+            """
+            SELECT d.DOC__SUMM__ID, d.SOURCE_CHANNEL, d.TARGET_CHANNEL, d.TARGET_CODE,
+                d.RET_REF_NUMBER
+            FROM OWS.DOC d
+            INNER JOIN TMP_DOC_SYNC t ON t.DOC__SUMM__ID = d.DOC__SUMM__ID
+            """,
+            fetch=True,
+        )
         logging.info("WAY4_DOC_COUNT=%s", len(rows))
         return rows
 
@@ -228,39 +240,52 @@ def dag_replication_settlement_doc():
     def _update_staging_doc(update_rows):
         connection_id = config["stagging_db"]
         rows = list(dict.fromkeys(update_rows))
-        # Three parameters per row, below SQL Server's limit of 2,100 per statement.
+        # Four parameters per row, below SQL Server's limit of 2,100 per statement.
         insert_batch_size = 500
         with closing(stagging_conn.__setconnection_cursor__(connection_id=connection_id)) as conn, closing(conn.cursor()) as cursor:
             try:
                 cursor.execute(
                     """
-                    SELECT TOP (0) SOURCE_CHANNEL, TARGET_CHANNEL, RET_REF_NUMBER
+                    SELECT TOP (0) SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
                     INTO #DOC_SYNC
                     FROM SQL_REPLICATE.dbo.DOC
                     """
                 )
                 for offset in range(0, len(rows), insert_batch_size):
                     batch = rows[offset:offset + insert_batch_size]
-                    values = ", ".join(["(?, ?, ?)"] * len(batch))
+                    values = ", ".join(["(?, ?, ?, ?)"] * len(batch))
                     params = [value for row in batch for value in row]
                     cursor.execute(
-                        f"INSERT INTO #DOC_SYNC (SOURCE_CHANNEL, TARGET_CHANNEL, RET_REF_NUMBER) VALUES {values}",
+                        f"INSERT INTO #DOC_SYNC (SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER) VALUES {values}",
                         params,
                     )
                 cursor.execute("CREATE UNIQUE CLUSTERED INDEX IX_DOC_SYNC_RET_REF_NUMBER ON #DOC_SYNC (RET_REF_NUMBER)")
                 cursor.execute(
                     """
                     UPDATE target
-                    SET SOURCE_CHANNEL = source.SOURCE_CHANNEL,
+                    SET SOURCE_CHANNEL = CASE
+                            WHEN NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
+                                THEN source.SOURCE_CHANNEL
+                            ELSE target.SOURCE_CHANNEL
+                        END,
                         TARGET_CHANNEL = CASE
                             WHEN NULLIF(LTRIM(RTRIM(target.TARGET_CHANNEL)), '') IS NULL
                                 THEN source.TARGET_CHANNEL
                             ELSE target.TARGET_CHANNEL
                         END,
+                        TARGET_CODE = CASE
+                            WHEN NULLIF(LTRIM(RTRIM(target.TARGET_CODE)), '') IS NULL
+                             AND NULLIF(LTRIM(RTRIM(source.TARGET_CODE)), '') IS NOT NULL
+                                THEN source.TARGET_CODE
+                            ELSE target.TARGET_CODE
+                        END,
                         SYNCH_TAG = 'Y'
                     FROM SQL_REPLICATE.dbo.DOC AS target
                     INNER JOIN #DOC_SYNC AS source ON source.RET_REF_NUMBER = target.RET_REF_NUMBER
-                    WHERE target.SOURCE_CHANNEL IS NULL
+                    WHERE (
+                          NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
+                          OR NULLIF(LTRIM(RTRIM(target.TARGET_CHANNEL)), '') IS NULL
+                      )
                       AND target.SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
                     """
                 )
@@ -386,6 +411,7 @@ def dag_replication_settlement_doc():
     @tracer.start_as_current_span(f"{dag_name}_task_processed")
     def sync_doc(checkpoint):
         page_size = 20000
+        max_pages_per_run = 2
         batch_size = 5000
         last_amnd_date = datetime.fromisoformat(checkpoint)
         last_doc_id = None
@@ -394,44 +420,66 @@ def dag_replication_settlement_doc():
         page_number = 0
 
         try:
-            while page := _get_candidate_doc(last_amnd_date, last_doc_id, last_ref_number, page_size):
+            for _ in range(max_pages_per_run):
+                page = _get_candidate_doc(last_amnd_date, last_doc_id, last_ref_number, page_size)
+                if not page:
+                    break
                 page_number += 1
-                doc_ids = list(dict.fromkeys(doc_id for doc_id, _, _ in page))
+                doc_ids = list(dict.fromkeys(row[0] for row in page))
                 logging.info("CANDIDATE_PAGE=%s ROW_COUNT=%s", page_number, len(page))
                 _truncate_oracle_temp()
                 _fill_oracle_temp(doc_ids)
                 way4_docs = _get_way4_doc()
 
                 way4_by_id = {}
-                for doc_id, source_channel, target_channel, _ in way4_docs:
-                    if source_channel and source_channel.strip():
+                for doc_id, source_channel, target_channel, target_code, way4_ref in way4_docs:
+                    if source_channel and source_channel.strip() and target_channel and target_channel.strip():
+                        code = target_code if target_code and target_code.strip() else None
                         way4_by_id.setdefault(doc_id, set()).add(
-                            (source_channel, target_channel)
+                            (source_channel, target_channel, code, str(way4_ref).strip() if way4_ref is not None else None)
                         )
 
-                donors = {}
-                for doc_id in doc_ids:
+                updates = []
+                for doc_id, _, ref_number, staging_source, staging_target in page:
+                    # Sebelum perubahan RRN:
+                    # if ref_number is None or not str(ref_number).strip():
+                    #     raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
+                    target_ref = str(ref_number).strip() if ref_number is not None else ""
+                    if not target_ref:
+                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
                     choices = way4_by_id.get(doc_id)
                     if not choices:
-                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a Way4 source channel")
-                    complete = {row for row in choices if row[1] and row[1].strip()} or choices
-                    if len(complete) != 1:
-                        raise RuntimeError(f"Page {page_number}: conflicting Way4 rows for candidate {doc_id}")
-                    donors[doc_id] = complete.pop()
-
-                updates = []
-                for doc_id, _, ref_number in page:
-                    if ref_number is None or not str(ref_number).strip():
-                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
-                    updates.append((*donors[doc_id], ref_number))
+                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a Way4 row with both channels")
+                    staging_source = (staging_source or "").strip()
+                    staging_target = (staging_target or "").strip()
+                    # Sebelum perubahan RRN:
+                    # compatible = [
+                    #     row for row in choices
+                    #     if (not staging_source or row[0].strip() == staging_source)
+                    #     and (not staging_target or row[1].strip() == staging_target)
+                    # ]
+                    # exact_ref = [row for row in compatible if row[3] == str(ref_number).strip()]
+                    # donors = {row[:3] for row in exact_ref or compatible}
+                    donors = {
+                        row[:3] for row in choices
+                        if row[3] and row[3] != target_ref
+                        and (not staging_source or row[0].strip() == staging_source)
+                        and (not staging_target or row[1].strip() == staging_target)
+                    }
+                    if len(donors) != 1:
+                        raise RuntimeError(
+                            f"Page {page_number}: candidate {doc_id} has {len(donors)} "
+                            "compatible Way4 values with a different RET_REF_NUMBER"
+                        )
+                    updates.append((*next(iter(donors)), ref_number))
 
                 for offset in range(0, len(updates), batch_size):
                     batch = updates[offset:offset + batch_size]
                     updated_count += _update_staging_doc(batch)
 
-                last_doc_id, last_amnd_date, last_ref_number = page[-1]
+                last_doc_id, last_amnd_date, last_ref_number = page[-1][:3]
 
-            logging.info("SYNC_FINISHED SUCCESS=%s FAILED=0", updated_count)
+            logging.info("SYNC_FINISHED SUCCESS=%s FAILED=0 PAGES=%s", updated_count, page_number)
             if not updated_count:
                 return None
             return {"last_amnd_date": last_amnd_date.isoformat(), "count_data": updated_count}
