@@ -433,11 +433,12 @@ def dag_replication_settlement_doc():
 
                 way4_by_id = {}
                 for doc_id, source_channel, target_channel, target_code, way4_ref in way4_docs:
-                    if source_channel and source_channel.strip() and target_channel and target_channel.strip():
-                        code = target_code if target_code and target_code.strip() else None
-                        way4_by_id.setdefault(doc_id, set()).add(
-                            (source_channel, target_channel, code, str(way4_ref).strip() if way4_ref is not None else None)
-                        )
+                    way4_by_id.setdefault(doc_id, set()).add((
+                        (source_channel or "").strip(),
+                        (target_channel or "").strip(),
+                        target_code if target_code and target_code.strip() else None,
+                        str(way4_ref).strip() if way4_ref is not None else "",
+                    ))
 
                 updates = []
                 for doc_id, _, ref_number, staging_source, staging_target in page:
@@ -447,9 +448,7 @@ def dag_replication_settlement_doc():
                     target_ref = str(ref_number).strip() if ref_number is not None else ""
                     if not target_ref:
                         raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
-                    choices = way4_by_id.get(doc_id)
-                    if not choices:
-                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a Way4 row with both channels")
+                    choices = way4_by_id.get(doc_id, ())
                     staging_source = (staging_source or "").strip()
                     staging_target = (staging_target or "").strip()
                     # Sebelum perubahan RRN:
@@ -461,15 +460,18 @@ def dag_replication_settlement_doc():
                     # exact_ref = [row for row in compatible if row[3] == str(ref_number).strip()]
                     # donors = {row[:3] for row in exact_ref or compatible}
                     donors = {
-                        row[:3] for row in choices
-                        if row[3] and row[3] != target_ref
-                        and (not staging_source or row[0].strip() == staging_source)
-                        and (not staging_target or row[1].strip() == staging_target)
+                        (staging_source or source, staging_target or target, code)
+                        for source, target, code, way4_ref in choices
+                        if way4_ref and way4_ref != target_ref
+                        and (source == staging_source or not source or not staging_source)
+                        and (target == staging_target or not target or not staging_target)
+                        and (staging_source or source)
+                        and (staging_target or target)
                     }
                     if len(donors) != 1:
                         raise RuntimeError(
                             f"Page {page_number}: candidate {doc_id} has {len(donors)} "
-                            "compatible Way4 values with a different RET_REF_NUMBER"
+                            "compatible Way4 values that fill the missing channels with a different RET_REF_NUMBER"
                         )
                     updates.append((*next(iter(donors)), ref_number))
 

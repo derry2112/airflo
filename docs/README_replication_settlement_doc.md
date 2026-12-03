@@ -18,8 +18,9 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
    `#DOC_SYNC` bersama `RET_REF_NUMBER` milik kandidat SQL Server. Jalankan
    `UPDATE ... JOIN` pada `RET_REF_NUMBER` selama minimal satu channel target masih kosong.
    Isi hanya channel yang kosong dan lengkapi `TARGET_CODE` jika target kosong
-   serta sumber terisi, lalu set `SYNCH_TAG = 'Y'`. Baris Way4 harus punya
-   kedua channel terisi dan cocok dengan channel staging yang sudah ada.
+   serta sumber terisi, lalu set `SYNCH_TAG = 'Y'`. Baris Way4 harus
+   menyediakan setiap channel yang kosong di staging. Nilai Way4 yang terisi
+   harus cocok dengan channel staging yang sudah ada.
    Referensi Way4 harus terisi dan berbeda dari referensi target.
    Bila hasilnya masih ambigu atau tidak ada yang cocok, halaman gagal.
 5. **Simpan hasil di PostgreSQL.** Jika seluruh batch dalam run berhasil dan ada
@@ -174,7 +175,7 @@ LIMIT 5;
 ## 7. Jika run gagal atau timeout
 
 - Buka log task yang gagal. Kandidat yang tidak ditemukan di Way4 atau
-  memiliki salah satu channel kosong menggagalkan run. Periksa data sumber
+  tidak dapat melengkapi channel yang kosong di staging menggagalkan run. Periksa data sumber
   sebelum trigger ulang.
 - Jika batch gagal, DAG berhenti dan checkpoint sukses terakhir tetap berlaku.
   Batch yang sudah commit tetap tersimpan. Saat trigger ulang, filter kandidat melewati baris yang sudah berhasil diisi.
