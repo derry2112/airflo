@@ -21,7 +21,10 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
    serta sumber terisi, lalu set `SYNCH_TAG = 'Y'`. Baris Way4 harus
    menyediakan setiap channel yang kosong di staging. Nilai Way4 yang terisi
    harus cocok dengan channel staging yang sudah ada.
-   Referensi Way4 harus terisi dan berbeda dari referensi target.
+   Jika tidak ada baris yang bisa melengkapi channel, baris Way4 dengan kedua
+   channel kosong tetap dapat dipakai untuk mengisi `TARGET_CODE` yang kosong
+   jika tersedia dan menandai `SYNCH_TAG = 'Y'`. Channel staging yang sudah
+   terisi dipertahankan. Referensi Way4 harus terisi dan berbeda dari target.
    Bila hasilnya masih ambigu atau tidak ada yang cocok, halaman gagal.
 5. **Simpan hasil di PostgreSQL.** Jika seluruh batch dalam run berhasil dan ada
    update, simpan timestamp kandidat terakhir dari SQL Server beserta jumlah
@@ -38,9 +41,12 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
 | Task Airflow | `get_candidate_doc` mengambil kandidat, `sync_doc` memprosesnya, lalu `save_checkpoint` menyimpan hasil | Nama dan urutan ketiga task tetap sama. `get_candidate_doc` sekarang hanya mengirim checkpoint. `sync_doc` membaca halaman kandidat dan mengirim ringkasan hasil ke `save_checkpoint` |
 
 Halaman pertama menyertakan kandidat yang timestamp-nya sama dengan checkpoint.
-Filter kandidat hanya mengambil dokumen dengan minimal satu channel kosong (NULL atau spasi).
+Filter kandidat mengambil dokumen dengan minimal satu channel kosong (NULL atau spasi) dan tanpa `SYNCH_TAG = 'Y'`.
 Setiap run memproses maksimal 2 halaman atau 40.000 kandidat. Trigger lagi
 untuk memproses kandidat yang tersisa.
+Setiap batch dikirim ke SQL Server sebagai satu parameter JSON untuk mengisi
+`#DOC_SYNC`. Database koneksi MSSQL perlu compatibility level 130 atau lebih
+tinggi untuk menjalankan `OPENJSON`.
 
 ## 3. Siapkan database dan Airflow
 
@@ -175,7 +181,7 @@ LIMIT 5;
 ## 7. Jika run gagal atau timeout
 
 - Buka log task yang gagal. Kandidat yang tidak ditemukan di Way4 atau
-  tidak dapat melengkapi channel yang kosong di staging menggagalkan run. Periksa data sumber
+  tidak memenuhi aturan pemilihan sumber menggagalkan run. Periksa data sumber
   sebelum trigger ulang.
 - Jika batch gagal, DAG berhenti dan checkpoint sukses terakhir tetap berlaku.
   Batch yang sudah commit tetap tersimpan. Saat trigger ulang, filter kandidat melewati baris yang sudah berhasil diisi.

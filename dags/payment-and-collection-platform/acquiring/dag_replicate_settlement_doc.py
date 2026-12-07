@@ -1,4 +1,5 @@
 import logging, os, sys
+import json
 from pathlib import Path
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
@@ -187,6 +188,7 @@ def dag_replication_settlement_doc():
                 SOURCE_CHANNEL, TARGET_CHANNEL
             FROM SQL_REPLICATE.dbo.DOC
             WHERE DOC__SUMM__ID IS NOT NULL
+              AND (SYNCH_TAG IS NULL OR SYNCH_TAG <> 'Y')
               AND (
                   NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NULL
                   OR NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL
@@ -240,8 +242,7 @@ def dag_replication_settlement_doc():
     def _update_staging_doc(update_rows):
         connection_id = config["stagging_db"]
         rows = list(dict.fromkeys(update_rows))
-        # Four parameters per row, below SQL Server's limit of 2,100 per statement.
-        insert_batch_size = 500
+        payload = json.dumps(rows, separators=(",", ":"), default=str)
         with closing(stagging_conn.__setconnection_cursor__(connection_id=connection_id)) as conn, closing(conn.cursor()) as cursor:
             try:
                 cursor.execute(
@@ -251,15 +252,30 @@ def dag_replication_settlement_doc():
                     FROM SQL_REPLICATE.dbo.DOC
                     """
                 )
-                for offset in range(0, len(rows), insert_batch_size):
-                    batch = rows[offset:offset + insert_batch_size]
-                    values = ", ".join(["(?, ?, ?, ?)"] * len(batch))
-                    params = [value for row in batch for value in row]
-                    cursor.execute(
-                        f"INSERT INTO #DOC_SYNC (SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER) VALUES {values}",
-                        params,
+                cursor.execute(
+                    """
+                    INSERT INTO #DOC_SYNC (SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER)
+                    SELECT SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
+                    FROM OPENJSON(CAST(? AS nvarchar(max)))
+                    WITH (
+                        SOURCE_CHANNEL nvarchar(max) '$[0]',
+                        TARGET_CHANNEL nvarchar(max) '$[1]',
+                        TARGET_CODE nvarchar(max) '$[2]',
+                        RET_REF_NUMBER nvarchar(max) '$[3]'
                     )
+                    """,
+                    (payload,),
+                )
                 cursor.execute("CREATE UNIQUE CLUSTERED INDEX IX_DOC_SYNC_RET_REF_NUMBER ON #DOC_SYNC (RET_REF_NUMBER)")
+                cursor.execute(
+                    """
+                    SELECT TOP (0) DOC__SUMM__ID,
+                        SOURCE_CHANNEL AS OLD_SOURCE_CHANNEL, TARGET_CHANNEL AS OLD_TARGET_CHANNEL,
+                        SOURCE_CHANNEL, TARGET_CHANNEL
+                    INTO #DOC_SYNC_RESULT
+                    FROM SQL_REPLICATE.dbo.DOC
+                    """
+                )
                 cursor.execute(
                     """
                     UPDATE target
@@ -280,24 +296,60 @@ def dag_replication_settlement_doc():
                             ELSE target.TARGET_CODE
                         END,
                         SYNCH_TAG = 'Y'
+                    OUTPUT inserted.DOC__SUMM__ID, deleted.SOURCE_CHANNEL, deleted.TARGET_CHANNEL,
+                        inserted.SOURCE_CHANNEL, inserted.TARGET_CHANNEL
+                    INTO #DOC_SYNC_RESULT (
+                        DOC__SUMM__ID, OLD_SOURCE_CHANNEL, OLD_TARGET_CHANNEL, SOURCE_CHANNEL, TARGET_CHANNEL
+                    )
                     FROM SQL_REPLICATE.dbo.DOC AS target
                     INNER JOIN #DOC_SYNC AS source ON source.RET_REF_NUMBER = target.RET_REF_NUMBER
                     WHERE (
                           NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
                           OR NULLIF(LTRIM(RTRIM(target.TARGET_CHANNEL)), '') IS NULL
                       )
+                      AND (target.SYNCH_TAG IS NULL OR target.SYNCH_TAG <> 'Y')
                       AND target.SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
                     """
                 )
-                rowcount = cursor.rowcount
+                cursor.execute(
+                    """
+                    SELECT DOC__SUMM__ID, COUNT_BIG(*),
+                        COUNT_BIG(CASE
+                            WHEN NULLIF(LTRIM(RTRIM(OLD_SOURCE_CHANNEL)), '') IS NULL
+                             AND NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NOT NULL
+                            THEN 1
+                        END),
+                        COUNT_BIG(CASE
+                            WHEN NULLIF(LTRIM(RTRIM(OLD_TARGET_CHANNEL)), '') IS NULL
+                             AND NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NOT NULL
+                            THEN 1
+                        END),
+                        COUNT_BIG(CASE
+                            WHEN NULLIF(LTRIM(RTRIM(SOURCE_CHANNEL)), '') IS NULL
+                             AND NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL
+                            THEN 1
+                        END)
+                    FROM #DOC_SYNC_RESULT
+                    GROUP BY DOC__SUMM__ID
+                    """
+                )
+                counts_by_doc = cursor.fetchall()
+                rowcount = sum(row[1] for row in counts_by_doc)
                 if rowcount != len(rows):
                     raise RuntimeError(f"Expected {len(rows)} SQL Server updates, got {rowcount}")
                 cursor.execute("DROP TABLE #DOC_SYNC")
+                cursor.execute("DROP TABLE #DOC_SYNC_RESULT")
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
         logging.info("BATCH_UPDATE_ROWCOUNT=%s", rowcount)
+        for doc_id, updated, source_updated, target_updated, both_channels_empty in counts_by_doc:
+            logging.info(
+                "BATCH_DOC_SYNC DOC__SUMM__ID=%s UPDATED_ROWS=%s "
+                "SOURCE_CHANNEL_UPDATED=%s TARGET_CHANNEL_UPDATED=%s BOTH_CHANNELS_STILL_EMPTY=%s",
+                doc_id, updated, source_updated, target_updated, both_channels_empty,
+            )
         return rowcount
 
     def _save_last_amnd_date(amnd_date, count_data = 0):
@@ -468,10 +520,16 @@ def dag_replication_settlement_doc():
                         and (staging_source or source)
                         and (staging_target or target)
                     }
+                    if not donors:
+                        donors = {
+                            (None, None, code)
+                            for source, target, code, way4_ref in choices
+                            if way4_ref and way4_ref != target_ref and not source and not target
+                        }
                     if len(donors) != 1:
                         raise RuntimeError(
                             f"Page {page_number}: candidate {doc_id} has {len(donors)} "
-                            "compatible Way4 values that fill the missing channels with a different RET_REF_NUMBER"
+                            "compatible Way4 values with a different RET_REF_NUMBER"
                         )
                     updates.append((*next(iter(donors)), ref_number))
 

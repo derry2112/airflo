@@ -821,3 +821,9 @@ Baris Way4	SOURCE_CHANNEL	TARGET_CHANNEL
 
 
 Keduanya cocok dengan SOURCE_CHANNEL = A. Kalau RET_REF_NUMBER target cocok dengan baris 1 saja, DAG mengisi X. Kalau nomor referensi tidak membantu membedakan keduanya, DAG masih harus memilih antara X dan Y. Itulah kondisi ambigu. DAG berhenti sebelum meng-update halaman itu, dan checkpoint tidak maju.
+
+| Ukuran batch | Total | Isi `#DOC_SYNC` | `UPDATE ... JOIN` |
+|---:|---:|---:|---:|
+| 1.000 | 16,03 dtk | 15,89 dtk | 0,07 dtk |
+| 2.000 | 26,24 dtk | 26,02 dtk | 0,07 dtk |
+| 5.000 | 60,62 dtk | 60,36 dtk | 0,10 dtk |

@@ -1,9 +1,12 @@
 """Regression tests for Way4 channel selection without importing Airflow."""
 import ast
+import json
+from contextlib import closing
 from datetime import datetime
 import logging
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 
@@ -63,6 +66,25 @@ class SettlementChannelSelectionTest(unittest.TestCase):
         self.scope["_update_staging_doc"].assert_not_called()
         self.scope["_save_error_log"].assert_called_once()
 
+    def test_way4_with_both_channels_null_still_updates_target(self):
+        for staging_channels in ((None, None), ("SRC", None), (None, "TGT")):
+            with self.subTest(staging_channels=staging_channels):
+                self.scope["_update_staging_doc"].reset_mock()
+                result = self.sync(staging_channels, [(10, None, None, "CODE", "way4-ref")])
+                self.assertEqual(result["count_data"], 1)
+                self.scope["_update_staging_doc"].assert_called_once_with(
+                    [(None, None, "CODE", "target-ref")]
+                )
+
+    def test_donor_with_available_channels_takes_precedence(self):
+        self.sync(
+            (None, None),
+            [(10, None, None, "FALLBACK", "ref-a"), (10, "SRC", "TGT", "CODE", "ref-b")],
+        )
+        self.scope["_update_staging_doc"].assert_called_once_with(
+            [("SRC", "TGT", "CODE", "target-ref")]
+        )
+
     def test_conflicting_existing_channel_blocks_update(self):
         with self.assertRaisesRegex(RuntimeError, "0 compatible Way4 values"):
             self.sync(("SRC", None), [(10, "OTHER", "TGT", None, "way4-ref")])
@@ -72,3 +94,56 @@ class SettlementChannelSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "0 compatible Way4 values"):
             self.sync(("SRC", None), [(10, None, "TGT", None, "target-ref")])
         self.scope["_update_staging_doc"].assert_not_called()
+
+
+class SettlementUpdateLoggingTest(unittest.TestCase):
+    def setUp(self):
+        tree = ast.parse(DAG_PATH.read_bytes())
+        update = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_update_staging_doc"
+        )
+        self.connection = Mock()
+        self.cursor = self.connection.cursor.return_value
+        self.scope = {
+            "closing": closing,
+            "json": json,
+            "logging": logging,
+            "config": {"stagging_db": "test"},
+            "stagging_conn": SimpleNamespace(
+                __setconnection_cursor__=Mock(return_value=self.connection)
+            ),
+        }
+        exec(compile(ast.Module(body=[update], type_ignores=[]), str(DAG_PATH), "exec"), self.scope)
+
+    def test_logs_updated_and_still_empty_counts_per_doc_id(self):
+        self.cursor.fetchall.return_value = [(10, 2, 0, 1, 1), (20, 1, 1, 0, 0)]
+        updates = [("SRC", "TGT", None, "ref-a"), (None, None, None, "ref-b"),
+                   ("SRC", "TGT", None, "ref-c")]
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(self.scope["_update_staging_doc"](updates), 3)
+        self.connection.commit.assert_called_once()
+        inserts = [
+            call.args for call in self.cursor.execute.call_args_list
+            if "INSERT INTO #DOC_SYNC" in call.args[0]
+        ]
+        self.assertEqual(len(inserts), 1)
+        self.assertIn("OPENJSON", inserts[0][0])
+        self.assertEqual(json.loads(inserts[0][1][0]), [list(row) for row in updates])
+        self.assertIn(
+            "INFO:root:BATCH_DOC_SYNC DOC__SUMM__ID=10 UPDATED_ROWS=2 "
+            "SOURCE_CHANNEL_UPDATED=0 TARGET_CHANNEL_UPDATED=1 BOTH_CHANNELS_STILL_EMPTY=1",
+            logs.output,
+        )
+        self.assertIn(
+            "INFO:root:BATCH_DOC_SYNC DOC__SUMM__ID=20 UPDATED_ROWS=1 "
+            "SOURCE_CHANNEL_UPDATED=1 TARGET_CHANNEL_UPDATED=0 BOTH_CHANNELS_STILL_EMPTY=0",
+            logs.output,
+        )
+
+    def test_update_count_mismatch_rolls_back(self):
+        self.cursor.fetchall.return_value = []
+        with self.assertRaisesRegex(RuntimeError, "Expected 1 SQL Server updates, got 0"):
+            self.scope["_update_staging_doc"]([("SRC", "TGT", None, "ref-a")])
+        self.connection.rollback.assert_called_once()
+        self.connection.commit.assert_not_called()
