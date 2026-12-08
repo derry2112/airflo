@@ -827,3 +827,11 @@ Keduanya cocok dengan SOURCE_CHANNEL = A. Kalau RET_REF_NUMBER target cocok deng
 | 1.000 | 16,03 dtk | 15,89 dtk | 0,07 dtk |
 | 2.000 | 26,24 dtk | 26,02 dtk | 0,07 dtk |
 | 5.000 | 60,62 dtk | 60,36 dtk | 0,10 dtk |
+
+| Kondisi di staging | Kondisi di Way4 | Hasil |
+|---|---|---|
+| Hanya `SOURCE_CHANNEL` kosong | Way4 punya `SOURCE_CHANNEL` | Isi source saja |
+| Hanya `TARGET_CHANNEL` kosong | Way4 punya `TARGET_CHANNEL` | Isi target saja |
+| Kedua channel kosong | Satu baris Way4 punya kedua channel | Isi keduanya |
+| Kedua channel kosong | Way4 hanya punya satu channel | Halaman gagal. Kode sekarang belum mengisi sebagian pada kondisi ini. |
+| Minimal satu channel kosong | Kedua channel Way4 `NULL` | Tetap update `SYNCH_TAG = 'Y'`. Channel staging yang sudah terisi dipertahankan. |

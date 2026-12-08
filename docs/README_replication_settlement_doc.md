@@ -21,11 +21,16 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
    serta sumber terisi, lalu set `SYNCH_TAG = 'Y'`. Baris Way4 harus
    menyediakan setiap channel yang kosong di staging. Nilai Way4 yang terisi
    harus cocok dengan channel staging yang sudah ada.
-   Jika tidak ada baris yang bisa melengkapi channel, baris Way4 dengan kedua
+   Jika kedua channel staging kosong dan tidak ada sumber yang bisa mengisi
+   keduanya, satu sumber Way4 yang jelas boleh mengisi channel yang tersedia.
+   Setelah diberi `SYNCH_TAG = 'Y'`, baris itu tidak diambil lagi meski satu
+   channel masih kosong. Jika tidak ada baris yang bisa mengisi channel, baris Way4 dengan kedua
    channel kosong tetap dapat dipakai untuk mengisi `TARGET_CODE` yang kosong
    jika tersedia dan menandai `SYNCH_TAG = 'Y'`. Channel staging yang sudah
-   terisi dipertahankan. Referensi Way4 harus terisi dan berbeda dari target.
-   Bila hasilnya masih ambigu atau tidak ada yang cocok, halaman gagal.
+   terisi dipertahankan. Sumber Way4 harus memiliki `DOC__SUMM__ID` dan `RET_REF_NUMBER` yang sama dengan target.
+   Kandidat dengan konflik nilai Way4 atau tanpa sumber yang cocok dilewati
+   dan dicatat sebagai warning. Kandidat lain tetap diproses, dan checkpoint
+   ditahan agar baris yang dilewati bisa diperiksa lagi.
 5. **Simpan hasil di PostgreSQL.** Jika seluruh batch dalam run berhasil dan ada
    update, simpan timestamp kandidat terakhir dari SQL Server beserta jumlah
    update. Jika batch gagal, gunakan checkpoint sukses sebelumnya saat

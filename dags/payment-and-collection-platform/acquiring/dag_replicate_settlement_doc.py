@@ -173,14 +173,17 @@ def dag_replication_settlement_doc():
             position_filter = "AMND_DATE >= ?"
             position_params = [last_amnd_date]
         else:
-            position_filter = """
+            reference_filter = "RET_REF_NUMBER IS NOT NULL" if last_ref_number is None else "RET_REF_NUMBER > ?"
+            position_filter = f"""
                 (AMND_DATE > ? OR (
                     AMND_DATE = ? AND (
-                        DOC__SUMM__ID > ? OR (DOC__SUMM__ID = ? AND RET_REF_NUMBER > ?)
+                        DOC__SUMM__ID > ? OR (DOC__SUMM__ID = ? AND {reference_filter})
                     )
                 ))
             """
-            position_params = [last_amnd_date, last_amnd_date, last_doc_id, last_doc_id, last_ref_number]
+            position_params = [last_amnd_date, last_amnd_date, last_doc_id, last_doc_id]
+            if last_ref_number is not None:
+                position_params.append(last_ref_number)
 
         return _mssql(
             f"""
@@ -247,32 +250,36 @@ def dag_replication_settlement_doc():
             try:
                 cursor.execute(
                     """
-                    SELECT TOP (0) SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
-                    INTO #DOC_SYNC
+                    SELECT TOP (0) DOC__SUMM__ID, SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
+                    INTO #TMP_DOC_SYNC
                     FROM SQL_REPLICATE.dbo.DOC
                     """
                 )
                 cursor.execute(
                     """
-                    INSERT INTO #DOC_SYNC (SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER)
-                    SELECT SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
+                    INSERT INTO #TMP_DOC_SYNC (DOC__SUMM__ID, SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER)
+                    SELECT DOC__SUMM__ID, SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, RET_REF_NUMBER
                     FROM OPENJSON(CAST(? AS nvarchar(max)))
                     WITH (
                         SOURCE_CHANNEL nvarchar(max) '$[0]',
                         TARGET_CHANNEL nvarchar(max) '$[1]',
                         TARGET_CODE nvarchar(max) '$[2]',
-                        RET_REF_NUMBER nvarchar(max) '$[3]'
+                        RET_REF_NUMBER nvarchar(max) '$[3]',
+                        DOC__SUMM__ID nvarchar(max) '$[4]'
                     )
                     """,
                     (payload,),
                 )
-                cursor.execute("CREATE UNIQUE CLUSTERED INDEX IX_DOC_SYNC_RET_REF_NUMBER ON #DOC_SYNC (RET_REF_NUMBER)")
+                cursor.execute(
+                    "CREATE UNIQUE CLUSTERED INDEX IX_TMP_DOC_SYNC_TARGET "
+                    "ON #TMP_DOC_SYNC (DOC__SUMM__ID, RET_REF_NUMBER)"
+                )
                 cursor.execute(
                     """
                     SELECT TOP (0) DOC__SUMM__ID,
                         SOURCE_CHANNEL AS OLD_SOURCE_CHANNEL, TARGET_CHANNEL AS OLD_TARGET_CHANNEL,
                         SOURCE_CHANNEL, TARGET_CHANNEL
-                    INTO #DOC_SYNC_RESULT
+                    INTO #TMP_DOC_SYNC_RESULT
                     FROM SQL_REPLICATE.dbo.DOC
                     """
                 )
@@ -298,11 +305,13 @@ def dag_replication_settlement_doc():
                         SYNCH_TAG = 'Y'
                     OUTPUT inserted.DOC__SUMM__ID, deleted.SOURCE_CHANNEL, deleted.TARGET_CHANNEL,
                         inserted.SOURCE_CHANNEL, inserted.TARGET_CHANNEL
-                    INTO #DOC_SYNC_RESULT (
+                    INTO #TMP_DOC_SYNC_RESULT (
                         DOC__SUMM__ID, OLD_SOURCE_CHANNEL, OLD_TARGET_CHANNEL, SOURCE_CHANNEL, TARGET_CHANNEL
                     )
                     FROM SQL_REPLICATE.dbo.DOC AS target
-                    INNER JOIN #DOC_SYNC AS source ON source.RET_REF_NUMBER = target.RET_REF_NUMBER
+                    INNER JOIN #TMP_DOC_SYNC AS source
+                        ON source.DOC__SUMM__ID = target.DOC__SUMM__ID
+                       AND source.RET_REF_NUMBER = target.RET_REF_NUMBER
                     WHERE (
                           NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
                           OR NULLIF(LTRIM(RTRIM(target.TARGET_CHANNEL)), '') IS NULL
@@ -329,7 +338,7 @@ def dag_replication_settlement_doc():
                              AND NULLIF(LTRIM(RTRIM(TARGET_CHANNEL)), '') IS NULL
                             THEN 1
                         END)
-                    FROM #DOC_SYNC_RESULT
+                    FROM #TMP_DOC_SYNC_RESULT
                     GROUP BY DOC__SUMM__ID
                     """
                 )
@@ -337,8 +346,8 @@ def dag_replication_settlement_doc():
                 rowcount = sum(row[1] for row in counts_by_doc)
                 if rowcount != len(rows):
                     raise RuntimeError(f"Expected {len(rows)} SQL Server updates, got {rowcount}")
-                cursor.execute("DROP TABLE #DOC_SYNC")
-                cursor.execute("DROP TABLE #DOC_SYNC_RESULT")
+                cursor.execute("DROP TABLE #TMP_DOC_SYNC")
+                cursor.execute("DROP TABLE #TMP_DOC_SYNC_RESULT")
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -469,6 +478,9 @@ def dag_replication_settlement_doc():
         last_doc_id = None
         last_ref_number = None
         updated_count = 0
+        ambiguous_count = 0
+        missing_ref_count = 0
+        no_donor_count = 0
         page_number = 0
 
         try:
@@ -483,13 +495,15 @@ def dag_replication_settlement_doc():
                 _fill_oracle_temp(doc_ids)
                 way4_docs = _get_way4_doc()
 
-                way4_by_id = {}
+                way4_by_key = {}
                 for doc_id, source_channel, target_channel, target_code, way4_ref in way4_docs:
-                    way4_by_id.setdefault(doc_id, set()).add((
+                    way4_ref = str(way4_ref).strip() if way4_ref is not None else ""
+                    if not way4_ref:
+                        continue
+                    way4_by_key.setdefault((doc_id, way4_ref), set()).add((
                         (source_channel or "").strip(),
                         (target_channel or "").strip(),
                         target_code if target_code and target_code.strip() else None,
-                        str(way4_ref).strip() if way4_ref is not None else "",
                     ))
 
                 updates = []
@@ -499,8 +513,13 @@ def dag_replication_settlement_doc():
                     #     raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
                     target_ref = str(ref_number).strip() if ref_number is not None else ""
                     if not target_ref:
-                        raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
-                    choices = way4_by_id.get(doc_id, ())
+                        missing_ref_count += 1
+                        logging.warning(
+                            "MISSING_TARGET_RET_REF_NUMBER PAGE=%s DOC__SUMM__ID=%s",
+                            page_number, doc_id,
+                        )
+                        continue
+                    choices = way4_by_key.get((doc_id, target_ref), ())
                     staging_source = (staging_source or "").strip()
                     staging_target = (staging_target or "").strip()
                     # Sebelum perubahan RRN:
@@ -513,25 +532,40 @@ def dag_replication_settlement_doc():
                     # donors = {row[:3] for row in exact_ref or compatible}
                     donors = {
                         (staging_source or source, staging_target or target, code)
-                        for source, target, code, way4_ref in choices
-                        if way4_ref and way4_ref != target_ref
-                        and (source == staging_source or not source or not staging_source)
+                        for source, target, code in choices
+                        if (source == staging_source or not source or not staging_source)
                         and (target == staging_target or not target or not staging_target)
                         and (staging_source or source)
                         and (staging_target or target)
                     }
+                    if not donors and not staging_source and not staging_target:
+                        donors = {
+                            (source or None, target or None, code)
+                            for source, target, code in choices
+                            if source or target
+                        }
                     if not donors:
                         donors = {
                             (None, None, code)
-                            for source, target, code, way4_ref in choices
-                            if way4_ref and way4_ref != target_ref and not source and not target
+                            for source, target, code in choices
+                            if not source and not target
                         }
-                    if len(donors) != 1:
-                        raise RuntimeError(
-                            f"Page {page_number}: candidate {doc_id} has {len(donors)} "
-                            "compatible Way4 values with a different RET_REF_NUMBER"
+                    if len(donors) > 1 or (not donors and len({row[:2] for row in choices}) > 1):
+                        ambiguous_count += 1
+                        logging.warning(
+                            "WAY4_CHANNEL_CONFLICT PAGE=%s DOC__SUMM__ID=%s RET_REF_NUMBER=%s "
+                            "WAY4_VALUES=%s COMPATIBLE_VALUES=%s",
+                            page_number, doc_id, target_ref, len(choices), len(donors),
                         )
-                    updates.append((*next(iter(donors)), ref_number))
+                        continue
+                    if not donors:
+                        no_donor_count += 1
+                        logging.warning(
+                            "NO_COMPATIBLE_WAY4_DONOR PAGE=%s DOC__SUMM__ID=%s RET_REF_NUMBER=%s WAY4_VALUES=%s",
+                            page_number, doc_id, target_ref, len(choices),
+                        )
+                        continue
+                    updates.append((*next(iter(donors)), ref_number, doc_id))
 
                 for offset in range(0, len(updates), batch_size):
                     batch = updates[offset:offset + batch_size]
@@ -539,7 +573,17 @@ def dag_replication_settlement_doc():
 
                 last_doc_id, last_amnd_date, last_ref_number = page[-1][:3]
 
-            logging.info("SYNC_FINISHED SUCCESS=%s FAILED=0 PAGES=%s", updated_count, page_number)
+            logging.info(
+                "SYNC_FINISHED SUCCESS=%s FAILED=0 PAGES=%s SKIPPED_AMBIGUOUS=%s SKIPPED_MISSING_RRN=%s "
+                "SKIPPED_NO_DONOR=%s",
+                updated_count, page_number, ambiguous_count, missing_ref_count, no_donor_count,
+            )
+            if ambiguous_count or missing_ref_count or no_donor_count:
+                logging.warning(
+                    "CHECKPOINT_NOT_ADVANCED SKIPPED_AMBIGUOUS=%s SKIPPED_MISSING_RRN=%s SKIPPED_NO_DONOR=%s",
+                    ambiguous_count, missing_ref_count, no_donor_count,
+                )
+                return None
             if not updated_count:
                 return None
             return {"last_amnd_date": last_amnd_date.isoformat(), "count_data": updated_count}
