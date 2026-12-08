@@ -29,11 +29,12 @@ run aktif. [Kode DAG](../dags/payment-and-collection-platform/acquiring/dag_repl
    jika tersedia dan menandai `SYNCH_TAG = 'Y'`. Channel staging yang sudah
    terisi dipertahankan. Sumber Way4 harus memiliki `DOC__SUMM__ID` dan `RET_REF_NUMBER` yang sama dengan target.
    Kandidat dengan konflik nilai Way4 atau tanpa sumber yang cocok dilewati
-   dan dicatat sebagai warning. Kandidat lain tetap diproses, dan checkpoint
-   ditahan agar baris yang dilewati bisa diperiksa lagi.
-5. **Simpan hasil di PostgreSQL.** Jika seluruh batch dalam run berhasil dan ada
-   update, simpan timestamp kandidat terakhir dari SQL Server beserta jumlah
-   update. Jika batch gagal, gunakan checkpoint sukses sebelumnya saat
+   dan dicatat sebagai warning. Kandidat lain tetap diproses. Baris yang
+   dilewati dengan tanggal lebih lama dari checkpoint baru perlu ditinjau
+   lewat log jika ingin diproses ulang.
+5. **Simpan hasil di PostgreSQL.** Jika halaman selesai diproses, simpan
+   timestamp kandidat terakhir dari SQL Server beserta jumlah update, termasuk
+   nol jika semua kandidat dilewati. Jika batch gagal, gunakan checkpoint sukses sebelumnya saat
    menjalankan ulang.
 
 ## 2. Perubahan dari implementasi awal

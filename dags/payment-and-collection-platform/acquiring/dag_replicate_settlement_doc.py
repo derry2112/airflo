@@ -126,12 +126,6 @@ def dag_replication_settlement_doc():
                 conn.rollback()
                 raise
 
-    # def _get_last_amnd_date():
-    #     result = _pg(""" SELECT last_amnd_date FROM sw_replicate.replication_settlement_doc_log ORDER BY created_date DESC LIMIT 1 """, fetch=True, one=True)
-    #     last_amnd_date = (result[0] if result and result[0] else datetime(1970, 1, 1))
-    #     logging.info("LAST_AMND_DATE=%s", last_amnd_date)
-    #     return last_amnd_date
-
     def _get_last_amnd_date():
         result = _pg(
             """
@@ -147,28 +141,7 @@ def dag_replication_settlement_doc():
         logging.info("LAST_AMND_DATE=%s", last_amnd_date)
         return last_amnd_date
 
-    # def _get_candidate_doc(last_amnd_date):
-    #     rows = _mssql(""" SELECT DOC__SUMM__ID FROM SQL_REPLICATE.dbo.DOC WHERE SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv') AND DOC__SUMM__ID IS NOT NULL AND (TARGET_CHANNEL IS NULL OR TARGET_CHANNEL = '') AND AMND_DATE > ? """,
-    #         [last_amnd_date], fetch=True
-    #     )
-    #     result = [
-    #         {
-    #             "doc_summ_id": str(row[0]) if row[0] is not None else None,
-    #             "source_channel": row[1],
-    #             "target_channel": row[2],
-    #             "amnd_date": row[3].isoformat() if row[3] else None,
-    #         }
-    #         for row in rows
-    #     ]
-    #     logging.info("CANDIDATE_DOC_COUNT=%s", len(result))
-    #     if result:
-    #         logging.info("ROW_TYPE=%s", type(result[0]))
-    #
-    #     return result
-
     def _get_candidate_doc(last_amnd_date, last_doc_id, last_ref_number, page_size):
-        # Revisit the checkpoint timestamp on restart. Already updated rows have
-        # a source channel, so pending rows at that timestamp are still eligible.
         if last_doc_id is None:
             position_filter = "AMND_DATE >= ?"
             position_params = [last_amnd_date]
@@ -219,11 +192,6 @@ def dag_replication_settlement_doc():
                 conn.rollback()
                 raise
 
-    # def _get_way4_doc():
-    #     rows = _oracle(""" SELECT d.DOC__SUMM__ID, d.SOURCE_CHANNEL, d.TARGET_CHANNEL, d.AMND_DATE FROM OWS.DOC d INNER JOIN TMP_DOC_SYNC t ON t.DOC__SUMM__ID = d.DOC__SUMM__ID """, fetch=True)
-    #     logging.info("WAY4_DOC_COUNT=%s", len(rows))
-    #     return rows
-
     def _get_way4_doc():
         rows = _oracle(
             """
@@ -237,14 +205,20 @@ def dag_replication_settlement_doc():
         logging.info("WAY4_DOC_COUNT=%s", len(rows))
         return rows
 
-    # def _update_staging_doc(update_rows):
-    #     rowcount = _mssql(""" UPDATE SQL_REPLICATE.dbo.DOC SET SOURCE_CHANNEL = ?, TARGET_CHANNEL = ?, SYNCH_TAG = 'Y' WHERE DOC__SUMM__ID = ? AND (TARGET_CHANNEL IS NULL OR TARGET_CHANNEL = '') """, update_rows, many=True)
-    #     logging.info("BATCH_UPDATE_ROWCOUNT=%s", rowcount)
-    #     return rowcount
-
     def _update_staging_doc(update_rows):
         connection_id = config["stagging_db"]
-        rows = list(dict.fromkeys(update_rows))
+        rows_by_key = {}
+        conflicting_keys = set()
+        for row in update_rows:
+            key = (row[4], row[3])
+            previous = rows_by_key.setdefault(key, row)
+            if previous != row:
+                conflicting_keys.add(key)
+        for doc_id, ref_number in conflicting_keys:
+            logging.warning("STAGING_UPDATE_SKIPPED DOC__SUMM__ID=%s RET_REF_NUMBER=%s", doc_id, ref_number)
+        rows = [row for key, row in rows_by_key.items() if key not in conflicting_keys]
+        if not rows:
+            return 0
         payload = json.dumps(rows, separators=(",", ":"), default=str)
         with closing(stagging_conn.__setconnection_cursor__(connection_id=connection_id)) as conn, closing(conn.cursor()) as cursor:
             try:
@@ -276,7 +250,7 @@ def dag_replication_settlement_doc():
                 )
                 cursor.execute(
                     """
-                    SELECT TOP (0) DOC__SUMM__ID,
+                    SELECT TOP (0) DOC__SUMM__ID, RET_REF_NUMBER,
                         SOURCE_CHANNEL AS OLD_SOURCE_CHANNEL, TARGET_CHANNEL AS OLD_TARGET_CHANNEL,
                         SOURCE_CHANNEL, TARGET_CHANNEL
                     INTO #TMP_DOC_SYNC_RESULT
@@ -285,6 +259,20 @@ def dag_replication_settlement_doc():
                 )
                 cursor.execute(
                     """
+                    WITH eligible AS (
+                        SELECT doc.*,
+                            COUNT_BIG(*) OVER (PARTITION BY doc.DOC__SUMM__ID, doc.RET_REF_NUMBER) AS eligible_count
+                        FROM SQL_REPLICATE.dbo.DOC AS doc
+                        INNER JOIN #TMP_DOC_SYNC AS batch
+                            ON batch.DOC__SUMM__ID = doc.DOC__SUMM__ID
+                           AND batch.RET_REF_NUMBER = doc.RET_REF_NUMBER
+                        WHERE (
+                              NULLIF(LTRIM(RTRIM(doc.SOURCE_CHANNEL)), '') IS NULL
+                              OR NULLIF(LTRIM(RTRIM(doc.TARGET_CHANNEL)), '') IS NULL
+                          )
+                          AND (doc.SYNCH_TAG IS NULL OR doc.SYNCH_TAG <> 'Y')
+                          AND doc.SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
+                    )
                     UPDATE target
                     SET SOURCE_CHANNEL = CASE
                             WHEN NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
@@ -303,21 +291,18 @@ def dag_replication_settlement_doc():
                             ELSE target.TARGET_CODE
                         END,
                         SYNCH_TAG = 'Y'
-                    OUTPUT inserted.DOC__SUMM__ID, deleted.SOURCE_CHANNEL, deleted.TARGET_CHANNEL,
+                    OUTPUT inserted.DOC__SUMM__ID, inserted.RET_REF_NUMBER,
+                        deleted.SOURCE_CHANNEL, deleted.TARGET_CHANNEL,
                         inserted.SOURCE_CHANNEL, inserted.TARGET_CHANNEL
                     INTO #TMP_DOC_SYNC_RESULT (
-                        DOC__SUMM__ID, OLD_SOURCE_CHANNEL, OLD_TARGET_CHANNEL, SOURCE_CHANNEL, TARGET_CHANNEL
+                        DOC__SUMM__ID, RET_REF_NUMBER, OLD_SOURCE_CHANNEL, OLD_TARGET_CHANNEL,
+                        SOURCE_CHANNEL, TARGET_CHANNEL
                     )
-                    FROM SQL_REPLICATE.dbo.DOC AS target
+                    FROM eligible AS target
                     INNER JOIN #TMP_DOC_SYNC AS source
                         ON source.DOC__SUMM__ID = target.DOC__SUMM__ID
                        AND source.RET_REF_NUMBER = target.RET_REF_NUMBER
-                    WHERE (
-                          NULLIF(LTRIM(RTRIM(target.SOURCE_CHANNEL)), '') IS NULL
-                          OR NULLIF(LTRIM(RTRIM(target.TARGET_CHANNEL)), '') IS NULL
-                      )
-                      AND (target.SYNCH_TAG IS NULL OR target.SYNCH_TAG <> 'Y')
-                      AND target.SOURCE_CODE IN ('AcqWcP--00', 'fin_credit_adv', 'fin_purchase_adv', 'purchase_chb_adv')
+                    WHERE target.eligible_count = 1
                     """
                 )
                 cursor.execute(
@@ -344,8 +329,20 @@ def dag_replication_settlement_doc():
                 )
                 counts_by_doc = cursor.fetchall()
                 rowcount = sum(row[1] for row in counts_by_doc)
+                skipped_keys = []
                 if rowcount != len(rows):
-                    raise RuntimeError(f"Expected {len(rows)} SQL Server updates, got {rowcount}")
+                    cursor.execute(
+                        """
+                        SELECT source.DOC__SUMM__ID, source.RET_REF_NUMBER
+                        FROM #TMP_DOC_SYNC AS source
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM #TMP_DOC_SYNC_RESULT AS result
+                            WHERE result.DOC__SUMM__ID = source.DOC__SUMM__ID
+                              AND result.RET_REF_NUMBER = source.RET_REF_NUMBER
+                        )
+                        """
+                    )
+                    skipped_keys = cursor.fetchall()
                 cursor.execute("DROP TABLE #TMP_DOC_SYNC")
                 cursor.execute("DROP TABLE #TMP_DOC_SYNC_RESULT")
                 conn.commit()
@@ -353,6 +350,8 @@ def dag_replication_settlement_doc():
                 conn.rollback()
                 raise
         logging.info("BATCH_UPDATE_ROWCOUNT=%s", rowcount)
+        for doc_id, ref_number in skipped_keys:
+            logging.warning("STAGING_UPDATE_SKIPPED DOC__SUMM__ID=%s RET_REF_NUMBER=%s", doc_id, ref_number)
         for doc_id, updated, source_updated, target_updated, both_channels_empty in counts_by_doc:
             logging.info(
                 "BATCH_DOC_SYNC DOC__SUMM__ID=%s UPDATED_ROWS=%s "
@@ -383,90 +382,11 @@ def dag_replication_settlement_doc():
             ]
         )
 
-    # @task
-    # @tracer.start_as_current_span(f"{dag_name}_task_unprocess")
-    # def get_candidate_doc():
-    #     last_amnd_date = _get_last_amnd_date()
-    #     return _get_candidate_doc(last_amnd_date)
 
     @task
     @tracer.start_as_current_span(f"{dag_name}_task_unprocess")
     def get_candidate_doc():
         return _get_last_amnd_date().isoformat()
-
-    # @task
-    # @tracer.start_as_current_span(f"{dag_name}_task_processed")
-    # def sync_doc(rows):
-    #     try:
-    #         logging.info("START_SYNC_DOC ROW_COUNT=%s", len(rows) if rows else 0)
-    #         if not rows:
-    #             return None
-    #
-    #         doc_summ_ids = [int(row["doc_summ_id"]) for row in rows if row["doc_summ_id"]]
-    #         logging.info("DOC_SUMM_ID_COUNT=%s", len(doc_summ_ids))
-    #         _truncate_oracle_temp()
-    #         _fill_oracle_temp(doc_summ_ids)
-    #         way4_docs = _get_way4_doc()
-    #
-    #         if not way4_docs:
-    #             logging.info("NO_WAY4_DOC_FOUND")
-    #             return None
-    #
-    #         max_amnd_date = None
-    #         update_rows = []
-    #
-    #         for doc in way4_docs:
-    #             try:
-    #                 doc_summ_id = doc[0]
-    #                 source_channel = doc[1]
-    #                 target_channel = doc[2]
-    #                 amnd_date = doc[3]
-    #                 update_rows.append((source_channel, target_channel, doc_summ_id))
-    #                 if max_amnd_date is None or amnd_date > max_amnd_date:
-    #                     max_amnd_date = amnd_date
-    #             except Exception as exc:
-    #                 logging.exception("FAILED_PREPARE_DOC_SUMM_ID=%s ERROR=%s", doc[0] if doc else None, str(exc))
-    #
-    #         if not update_rows:
-    #             logging.info("NO_UPDATE_ROWS")
-    #             return None
-    #         logging.info("TOTAL_UPDATE_ROWS=%s", len(update_rows))
-    #
-    #         BATCH_SIZE = 5000
-    #         success_count = 0
-    #         error_count = 0
-    #
-    #         for i in range(0, len(update_rows), BATCH_SIZE):
-    #             batch = update_rows[i:i + BATCH_SIZE]
-    #
-    #             try:
-    #                 updated = _update_staging_doc(batch)
-    #                 success_count += len(batch)
-    #                 logging.info("BATCH %s-%s UPDATED=%s", i + 1, i + len(batch), updated)
-    #             except Exception as exc:
-    #                 error_count += len(batch)
-    #                 logging.exception("BATCH_FAILED START=%s END=%s COUNT=%s", i + 1, i + len(batch), len(batch))
-    #                 try:
-    #                     _save_error_log(
-    #                         f"BATCH_START={i+1}, "
-    #                         f"BATCH_END={i+len(batch)}, "
-    #                         f"COUNT={len(batch)}, "
-    #                         f"ERROR={str(exc)}"
-    #                     )
-    #
-    #                 except Exception:
-    #                     logging.exception("FAILED_SAVE_ERROR_LOG")
-    #                 continue
-    #
-    #         logging.info("SYNC_FINISHED SUCCESS=%s FAILED=%s", success_count, error_count)
-    #         if success_count == 0:
-    #             return None
-    #         return {"last_amnd_date": (max_amnd_date.isoformat() if max_amnd_date else None), "count_data": success_count}
-    #     finally:
-    #         try:
-    #             _truncate_oracle_temp()
-    #         except Exception:
-    #             logging.exception("FAILED_TRUNCATE_TMP_DOC_SYNC")
 
     @task
     @tracer.start_as_current_span(f"{dag_name}_task_processed")
@@ -481,6 +401,7 @@ def dag_replication_settlement_doc():
         ambiguous_count = 0
         missing_ref_count = 0
         no_donor_count = 0
+        staging_skipped_count = 0
         page_number = 0
 
         try:
@@ -508,9 +429,6 @@ def dag_replication_settlement_doc():
 
                 updates = []
                 for doc_id, _, ref_number, staging_source, staging_target in page:
-                    # Sebelum perubahan RRN:
-                    # if ref_number is None or not str(ref_number).strip():
-                    #     raise RuntimeError(f"Page {page_number}: candidate {doc_id} lacks a target RET_REF_NUMBER")
                     target_ref = str(ref_number).strip() if ref_number is not None else ""
                     if not target_ref:
                         missing_ref_count += 1
@@ -522,14 +440,6 @@ def dag_replication_settlement_doc():
                     choices = way4_by_key.get((doc_id, target_ref), ())
                     staging_source = (staging_source or "").strip()
                     staging_target = (staging_target or "").strip()
-                    # Sebelum perubahan RRN:
-                    # compatible = [
-                    #     row for row in choices
-                    #     if (not staging_source or row[0].strip() == staging_source)
-                    #     and (not staging_target or row[1].strip() == staging_target)
-                    # ]
-                    # exact_ref = [row for row in compatible if row[3] == str(ref_number).strip()]
-                    # donors = {row[:3] for row in exact_ref or compatible}
                     donors = {
                         (staging_source or source, staging_target or target, code)
                         for source, target, code in choices
@@ -569,22 +479,24 @@ def dag_replication_settlement_doc():
 
                 for offset in range(0, len(updates), batch_size):
                     batch = updates[offset:offset + batch_size]
-                    updated_count += _update_staging_doc(batch)
+                    updated = _update_staging_doc(batch)
+                    updated_count += updated
+                    staging_skipped_count += len(set(batch)) - updated
 
                 last_doc_id, last_amnd_date, last_ref_number = page[-1][:3]
 
             logging.info(
                 "SYNC_FINISHED SUCCESS=%s FAILED=0 PAGES=%s SKIPPED_AMBIGUOUS=%s SKIPPED_MISSING_RRN=%s "
-                "SKIPPED_NO_DONOR=%s",
-                updated_count, page_number, ambiguous_count, missing_ref_count, no_donor_count,
+                "SKIPPED_NO_DONOR=%s SKIPPED_STAGING_UPDATE=%s",
+                updated_count, page_number, ambiguous_count, missing_ref_count, no_donor_count, staging_skipped_count,
             )
-            if ambiguous_count or missing_ref_count or no_donor_count:
+            if ambiguous_count or missing_ref_count or no_donor_count or staging_skipped_count:
                 logging.warning(
-                    "CHECKPOINT_NOT_ADVANCED SKIPPED_AMBIGUOUS=%s SKIPPED_MISSING_RRN=%s SKIPPED_NO_DONOR=%s",
-                    ambiguous_count, missing_ref_count, no_donor_count,
+                    "CHECKPOINT_WITH_SKIPS SKIPPED_AMBIGUOUS=%s SKIPPED_MISSING_RRN=%s "
+                    "SKIPPED_NO_DONOR=%s SKIPPED_STAGING_UPDATE=%s",
+                    ambiguous_count, missing_ref_count, no_donor_count, staging_skipped_count,
                 )
-                return None
-            if not updated_count:
+            if not page_number:
                 return None
             return {"last_amnd_date": last_amnd_date.isoformat(), "count_data": updated_count}
         except Exception as exc:

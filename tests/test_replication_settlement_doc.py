@@ -73,11 +73,11 @@ class SettlementChannelSelectionTest(unittest.TestCase):
                 [(10, "SRC", None, None, "target-ref"), (10, None, "TGT", None, "target-ref")],
             )
         self.scope["_update_staging_doc"].assert_not_called()
-        self.assertIsNone(result)
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 0})
         self.scope["_save_error_log"].assert_not_called()
         self.assertTrue(any("WAY4_CHANNEL_CONFLICT" in entry for entry in logs.output))
 
-    def test_conflict_skips_one_candidate_and_keeps_checkpoint(self):
+    def test_conflict_skips_one_candidate_and_returns_checkpoint(self):
         self.scope["_get_candidate_doc"] = Mock(side_effect=[
             [(10, CHECKPOINT, "ref-a", None, None), (10, CHECKPOINT, "ref-b", None, None)],
             [],
@@ -88,14 +88,14 @@ class SettlementChannelSelectionTest(unittest.TestCase):
         ])
         with self.assertLogs(level="WARNING") as logs:
             result = self.scope["sync_doc"](CHECKPOINT.isoformat())
-        self.assertIsNone(result)
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 1})
         self.scope["_update_staging_doc"].assert_called_once_with([
             ("SRC", "TGT", None, "ref-b", 10),
         ])
-        self.assertTrue(any("CHECKPOINT_NOT_ADVANCED" in entry for entry in logs.output))
+        self.assertTrue(any("CHECKPOINT_WITH_SKIPS" in entry for entry in logs.output))
         self.scope["_save_error_log"].assert_not_called()
 
-    def test_missing_reference_warns_and_keeps_checkpoint(self):
+    def test_missing_reference_warns_and_returns_checkpoint(self):
         for missing in (None, "", " "):
             with self.subTest(missing=missing):
                 update = self.scope["_update_staging_doc"]
@@ -108,11 +108,11 @@ class SettlementChannelSelectionTest(unittest.TestCase):
                 self.scope["_get_way4_doc"] = Mock(return_value=[(10, "SRC", "TGT", None, "ref-b")])
                 with self.assertLogs(level="WARNING") as logs:
                     result = self.scope["sync_doc"](CHECKPOINT.isoformat())
-                self.assertIsNone(result)
+                self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 1})
                 self.assertEqual(candidates.call_args.args[:3], (CHECKPOINT, 10, missing))
                 update.assert_called_once_with([("SRC", "TGT", None, "ref-b", 10)])
                 self.assertTrue(any("MISSING_TARGET_RET_REF_NUMBER" in entry for entry in logs.output))
-                self.assertTrue(any("CHECKPOINT_NOT_ADVANCED" in entry for entry in logs.output))
+                self.assertTrue(any("CHECKPOINT_WITH_SKIPS" in entry for entry in logs.output))
                 self.scope["_save_error_log"].assert_not_called()
 
     def test_candidate_query_continues_after_null_reference(self):
@@ -153,7 +153,7 @@ class SettlementChannelSelectionTest(unittest.TestCase):
     def test_conflicting_existing_channel_blocks_update(self):
         with self.assertLogs(level="WARNING") as logs:
             result = self.sync(("SRC", None), [(10, "OTHER", "TGT", None, "target-ref")])
-        self.assertIsNone(result)
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 0})
         self.assertTrue(any("NO_COMPATIBLE_WAY4_DONOR" in entry for entry in logs.output))
         self.scope["_update_staging_doc"].assert_not_called()
         self.scope["_save_error_log"].assert_not_called()
@@ -161,21 +161,21 @@ class SettlementChannelSelectionTest(unittest.TestCase):
     def test_matching_only_doc_id_or_only_reference_cannot_supply_channels(self):
         with self.assertLogs(level="WARNING") as logs:
             result = self.sync(("SRC", None), [(10, None, "TGT", None, "other-ref"), (20, None, "TGT", None, "target-ref")])
-        self.assertIsNone(result)
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 0})
         self.assertTrue(any("NO_COMPATIBLE_WAY4_DONOR" in entry for entry in logs.output))
         self.scope["_update_staging_doc"].assert_not_called()
 
-    def test_missing_donor_does_not_block_other_updates_or_advance_checkpoint(self):
+    def test_missing_donor_does_not_block_other_updates_or_checkpoint(self):
         self.scope["_get_candidate_doc"] = Mock(side_effect=[
             [(10, CHECKPOINT, "no-match", None, None), (10, CHECKPOINT, "match", None, None)], [],
         ])
         self.scope["_get_way4_doc"] = Mock(return_value=[(10, "SRC", "TGT", None, "match")])
         with self.assertLogs(level="WARNING") as logs:
             result = self.scope["sync_doc"](CHECKPOINT.isoformat())
-        self.assertIsNone(result)
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 1})
         self.scope["_update_staging_doc"].assert_called_once_with([("SRC", "TGT", None, "match", 10)])
         self.scope["_save_error_log"].assert_not_called()
-        self.assertTrue(any("CHECKPOINT_NOT_ADVANCED" in entry and "SKIPPED_NO_DONOR=1" in entry for entry in logs.output))
+        self.assertTrue(any("CHECKPOINT_WITH_SKIPS" in entry and "SKIPPED_NO_DONOR=1" in entry for entry in logs.output))
 
     def test_two_references_for_one_doc_are_updated_in_one_batch(self):
         self.scope["_get_candidate_doc"] = Mock(side_effect=[
@@ -191,6 +191,31 @@ class SettlementChannelSelectionTest(unittest.TestCase):
             ("SRC", "TGT", None, "ref-a", 10),
             ("TGT", "SRC", None, "ref-b", 10),
         ])
+
+    def test_staging_skip_still_returns_checkpoint(self):
+        self.scope["_update_staging_doc"].return_value = 0
+        with self.assertLogs(level="WARNING") as logs:
+            result = self.sync((None, None), [(10, "SRC", "TGT", None, "target-ref")])
+        self.assertEqual(result, {"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 0})
+        self.assertTrue(any("SKIPPED_STAGING_UPDATE=1" in entry for entry in logs.output))
+        self.scope["_save_error_log"].assert_not_called()
+
+
+    def test_save_checkpoint_accepts_zero_updates(self):
+        tree = ast.parse(DAG_PATH.read_bytes())
+        save = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "save_checkpoint"
+        )
+        save.decorator_list = []
+        persist = Mock()
+        scope = {"datetime": datetime, "_save_last_amnd_date": persist}
+        exec(compile(ast.Module(body=[save], type_ignores=[]), str(DAG_PATH), "exec"), scope)
+
+        scope["save_checkpoint"](None)
+        persist.assert_not_called()
+        scope["save_checkpoint"]({"last_amnd_date": CHECKPOINT.isoformat(), "count_data": 0})
+        persist.assert_called_once_with(CHECKPOINT, 0)
 
 
 class SettlementUpdateLoggingTest(unittest.TestCase):
@@ -238,9 +263,28 @@ class SettlementUpdateLoggingTest(unittest.TestCase):
             logs.output,
         )
 
-    def test_update_count_mismatch_rolls_back(self):
-        self.cursor.fetchall.return_value = []
-        with self.assertRaisesRegex(RuntimeError, "Expected 1 SQL Server updates, got 0"):
-            self.scope["_update_staging_doc"]([("SRC", "TGT", None, "ref-a", 10)])
-        self.connection.rollback.assert_called_once()
-        self.connection.commit.assert_not_called()
+    def test_update_skips_conflicting_target_and_commits_other_rows(self):
+        self.cursor.fetchall.side_effect = [[(10, 1, 1, 1, 0)], [(20, "ref-b")]]
+        with self.assertLogs(level="WARNING") as logs:
+            updated = self.scope["_update_staging_doc"]([
+                ("SRC", "TGT", None, "ref-a", 10), ("SRC", "TGT", None, "ref-b", 20),
+            ])
+        self.assertEqual(updated, 1)
+        self.assertIn(
+            "WARNING:root:STAGING_UPDATE_SKIPPED DOC__SUMM__ID=20 RET_REF_NUMBER=ref-b",
+            logs.output,
+        )
+        self.connection.commit.assert_called_once()
+        self.connection.rollback.assert_not_called()
+
+    def test_conflicting_payload_does_not_reach_sql_server(self):
+        with self.assertLogs(level="WARNING") as logs:
+            updated = self.scope["_update_staging_doc"]([
+                ("A", "TGT", None, "ref-a", 10), ("B", "TGT", None, "ref-a", 10),
+            ])
+        self.assertEqual(updated, 0)
+        self.assertIn(
+            "WARNING:root:STAGING_UPDATE_SKIPPED DOC__SUMM__ID=10 RET_REF_NUMBER=ref-a",
+            logs.output,
+        )
+        self.cursor.execute.assert_not_called()

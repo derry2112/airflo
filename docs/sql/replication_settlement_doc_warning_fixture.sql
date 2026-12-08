@@ -34,4 +34,69 @@ VALUES
 -- 8700000300002: WAY4_CHANNEL_CONFLICT, kolom staging tetap kosong.
 -- 8700000300003: NO_COMPATIBLE_WAY4_DONOR, kolom staging tetap kosong.
 -- 8700000300004: MISSING_TARGET_RET_REF_NUMBER, kolom staging tetap kosong.
--- Checkpoint sukses terakhir tetap berlaku karena ada kandidat yang dilewati.
+-- Checkpoint tetap disimpan dengan count_data = 1 meskipun ada kandidat yang dilewati.
+
+-- #oracle (OWS) — duplikasi 20.000 data valid
+INSERT INTO OWS.DOC (
+    DOC__SUMM__ID, RET_REF_NUMBER, AMND_DATE,
+    SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE
+)
+WITH numbers AS (
+    SELECT LEVEL AS n
+    FROM dual
+    CONNECT BY LEVEL <= 20000
+)
+SELECT
+    8700000400000 + n.n,
+    TO_CHAR(8700000400000 + n.n, 'FM9999999999999'),
+    CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE),
+    src.SOURCE_CHANNEL,
+    src.TARGET_CHANNEL,
+    src.TARGET_CODE
+FROM OWS.DOC src
+CROSS JOIN numbers n
+WHERE src.DOC__SUMM__ID = 8700000300001
+  AND src.RET_REF_NUMBER = 'SIM-WARN-OK'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM OWS.DOC existing
+      WHERE existing.RET_REF_NUMBER = TO_CHAR(8700000400000 + n.n, 'FM9999999999999')
+  );
+
+COMMIT;
+
+-- #mssql (SQL_REPLICATE) — duplikasi 20.000 data valid
+SET QUOTED_IDENTIFIER ON;
+;WITH digits AS (
+    SELECT n
+    FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS d(n)
+), numbers AS (
+    SELECT 1 + a.n + 10*b.n + 100*c.n + 1000*d.n + 10000*e.n AS n
+    FROM digits a
+    CROSS JOIN digits b
+    CROSS JOIN digits c
+    CROSS JOIN digits d
+    CROSS JOIN digits e
+    WHERE e.n < 2
+)
+INSERT INTO dbo.DOC (
+    ID, DOC__SUMM__ID, RET_REF_NUMBER, AMND_DATE, SOURCE_CODE,
+    SOURCE_CHANNEL, TARGET_CHANNEL, TARGET_CODE, SYNCH_TAG
+)
+SELECT
+    8700000700000 + n.n,
+    8700000400000 + n.n,
+    CONVERT(varchar(64), 8700000400000 + n.n),
+    GETUTCDATE(),
+    src.SOURCE_CODE,
+    NULL, NULL, NULL, NULL
+FROM dbo.DOC src
+CROSS JOIN numbers n
+WHERE src.DOC__SUMM__ID = 8700000300001
+  AND src.RET_REF_NUMBER = 'SIM-WARN-OK'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dbo.DOC existing
+      WHERE existing.RET_REF_NUMBER =
+          CONVERT(varchar(64), 8700000400000 + n.n)
+  );
